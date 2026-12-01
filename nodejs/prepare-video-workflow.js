@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
 import { resolveDramartTeamId } from './dramart-team.js';
 import { resolveDramartVisualPromptId } from './dramart-style.js';
+import { needsLogoutCheck } from './dramart-query-error.js';
+import { VIDEO_LOGOUT_CHECK_SIGNAL } from './video-child-runner.js';
 import { createVideoTempImages, materializeVideoImages } from './video-temp-images.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1054,72 +1056,93 @@ async function submitGeneration(page, root) {
   await wait(1500);
 }
 
-async function waitForGenerationResult(page, taskEpisode) {
-  const startedAt = Date.now();
+export async function waitForGenerationResult(page, taskEpisode, {
+  now = Date.now,
+  sleep = wait,
+  confirmationTimeoutMs = GENERATION_TIMEOUT_MS,
+  log = console.error,
+  onLogoutCheck,
+} = {}) {
+  const startedAt = now();
+  let confirmed = false;
   let lastState = null;
+  let lastErrorLogAt = -Infinity;
 
-  while (Date.now() - startedAt < GENERATION_TIMEOUT_MS) {
-    lastState = await page.evaluate(async ({ teamId, projectId, shotId }) => {
-      const token = localStorage.getItem('DRAMART_AUTH_TOKEN');
-      const refreshToken = localStorage.getItem('DRAMART_REFRESH_TOKEN');
-      const response = await fetch('/proxy/api/v1/tasks/video/list', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          Authorization: token,
-          'X-Vsd-Auth-Token': token,
-          'X-Vsd-Refresh-Token': refreshToken || '',
-        },
-        body: JSON.stringify({ TeamId: teamId, ProjectId: projectId, Filters: { ShotIds: [shotId] } }),
-      });
-      const data = await response.json();
-      const videos = (data.Result?.Videos || []).filter((item) => item.ShotId === shotId);
-      const video = videos
-        .sort((a, b) => {
-          const aTime = Date.parse(a.CreatedAt || a.UpdatedAt || '') || 0;
-          const bTime = Date.parse(b.CreatedAt || b.UpdatedAt || '') || 0;
-          if (bTime !== aTime) return bTime - aTime;
-          return String(b.Version || '').localeCompare(String(a.Version || ''));
-        })[0] || null;
-      const generated = video?.GeneratedVideos || [];
-      const videoUrls = generated.map((item) => item.VideoUrl || item.VideoPreviewUrl).filter(Boolean);
-      const arkTaskIds = generated.map((item) => item.ArkTaskId).filter(Boolean);
-      const rawStatus = String(video?.Status || '').toLowerCase();
-      let status = 'processing';
-      if (['done', 'completed', 'succeeded', 'success'].includes(rawStatus) || videoUrls.length > 0) status = 'succeeded';
-      if (['failed', 'error', 'cancelled', 'canceled'].includes(rawStatus) || video?.FailedReason || video?.FailedCode) status = 'failed';
-
-      return {
-        status,
-        rawStatus,
-        shotId,
-        version: video?.Version || '',
-        createdAt: video?.CreatedAt || '',
-        updatedAt: video?.UpdatedAt || '',
-        videoUrls,
-        arkTaskIds,
-        failedCode: video?.FailedCode || '',
-        failedType: video?.FailedType || '',
-        failedMessage: video?.FailedMessage || video?.FailedMessageEn || '',
-        failedReason: video?.FailedReason || '',
-        latestVideo: video,
-        response: data,
-      };
-    }, {
-      teamId: taskEpisode.TeamId,
-      projectId: taskEpisode.ProjectId,
-      shotId: taskEpisode.ShotId,
-    });
-
-    if (lastState.status !== 'processing') return lastState;
-    await wait(3000);
+  while (confirmed || now() - startedAt < confirmationTimeoutMs) {
+    try {
+      lastState = await queryGenerationResult(page, taskEpisode);
+      if (lastState.status !== 'processing') return lastState;
+      confirmed ||= Boolean(lastState.latestVideo);
+    } catch (error) {
+      if (needsLogoutCheck(error)) onLogoutCheck?.();
+      const failedAt = now();
+      if (failedAt - lastErrorLogAt >= 60000) {
+        log(`[video.poll_retry] task_id=${TASK_ID} shot_id=${taskEpisode.ShotId} error=${String(error)}`);
+        lastErrorLogAt = failedAt;
+      }
+    }
+    await sleep(3000);
   }
 
-  return {
-    status: 'timeout',
-    timeoutMs: GENERATION_TIMEOUT_MS,
-    lastState,
-  };
+  return { status: 'timeout', timeoutMs: confirmationTimeoutMs, lastState };
+}
+
+async function queryGenerationResult(page, taskEpisode) {
+  return page.evaluate(async ({ teamId, projectId, shotId }) => {
+    const token = localStorage.getItem('DRAMART_AUTH_TOKEN');
+    const refreshToken = localStorage.getItem('DRAMART_REFRESH_TOKEN');
+    const response = await fetch('/proxy/api/v1/tasks/video/list', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        Authorization: token,
+        'X-Vsd-Auth-Token': token,
+        'X-Vsd-Refresh-Token': refreshToken || '',
+      },
+      body: JSON.stringify({ TeamId: teamId, ProjectId: projectId, Filters: { ShotIds: [shotId] } }),
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!response.ok) throw new Error(`/proxy/api/v1/tasks/video/list HTTP ${response.status}`);
+    const data = await response.json();
+    const upstreamError = data?.ResponseMetadata?.Error || data?.responseMetadata?.error;
+    if (upstreamError) throw new Error(`/proxy/api/v1/tasks/video/list: ${JSON.stringify(upstreamError)}`);
+    const videos = (data.Result?.Videos || []).filter((item) => item.ShotId === shotId);
+    const video = videos
+      .sort((a, b) => {
+        const aTime = Date.parse(a.CreatedAt || a.UpdatedAt || '') || 0;
+        const bTime = Date.parse(b.CreatedAt || b.UpdatedAt || '') || 0;
+        if (bTime !== aTime) return bTime - aTime;
+        return String(b.Version || '').localeCompare(String(a.Version || ''));
+      })[0] || null;
+    const generated = video?.GeneratedVideos || [];
+    const videoUrls = generated.map((item) => item.VideoUrl || item.VideoPreviewUrl).filter(Boolean);
+    const arkTaskIds = generated.map((item) => item.ArkTaskId).filter(Boolean);
+    const rawStatus = String(video?.Status || '').toLowerCase();
+    let status = 'processing';
+    if (['done', 'completed', 'succeeded', 'success'].includes(rawStatus) || videoUrls.length > 0) status = 'succeeded';
+    if (['failed', 'error', 'cancelled', 'canceled', 'expired'].includes(rawStatus) || video?.FailedReason || video?.FailedCode) status = 'failed';
+
+    return {
+      status,
+      rawStatus,
+      shotId,
+      version: video?.Version || '',
+      createdAt: video?.CreatedAt || '',
+      updatedAt: video?.UpdatedAt || '',
+      videoUrls,
+      arkTaskIds,
+      failedCode: video?.FailedCode || '',
+      failedType: video?.FailedType || '',
+      failedMessage: video?.FailedMessage || video?.FailedMessageEn || '',
+      failedReason: video?.FailedReason || '',
+      latestVideo: video,
+      response: data,
+    };
+  }, {
+    teamId: taskEpisode.TeamId,
+    projectId: taskEpisode.ProjectId,
+    shotId: taskEpisode.ShotId,
+  });
 }
 
 export function summarizeVideoMetaInput(videoMeta = {}) {
@@ -1182,7 +1205,8 @@ async function verifyCurrentTaskShot(page, taskEpisode, request) {
 
 function captureGenerationNetwork(page) {
   const captures = [];
-  const interesting = (url) => /\/proxy\/api\/v1\/(video|generation|shot|task)|\/contents\/generations\/tasks/i.test(url);
+  const interesting = (url) => !url.includes('/proxy/api/v1/tasks/video/list')
+    && /\/proxy\/api\/v1\/(video|generation|shot|task)|\/contents\/generations\/tasks/i.test(url);
 
   page.on('request', (request) => {
     const url = request.url();
@@ -1338,7 +1362,9 @@ async function main() {
         await wait(SUBMIT_DELAY_MS);
         await submitGeneration(page, shotModule);
         await updateTaskStatus(page, '视频生成中', `ShotId: ${taskEpisode.ShotId}`);
-        const result = await waitForGenerationResult(page, taskEpisode);
+        const result = await waitForGenerationResult(page, taskEpisode, {
+          onLogoutCheck: () => console.log(VIDEO_LOGOUT_CHECK_SIGNAL),
+        });
         await updateTaskStatus(
           page,
           result.status === 'succeeded' ? '视频生成完成' : '视频生成失败',
@@ -1352,7 +1378,7 @@ async function main() {
     const state = await page.evaluate(() => ({
       url: location.href,
       bodyText: document.body.innerText.slice(0, 1500),
-    }));
+    })).catch(() => null);
     const resultPayload = { project, taskEpisode, referenceLabel, verifiedShot, generationResult, networkCaptures, state };
     console.log(
       shouldSubmit ? '已点击生成并等待结果:' : '已完成填写，未提交生成任务:',

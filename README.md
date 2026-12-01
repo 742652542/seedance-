@@ -65,8 +65,7 @@ Chrome 查找顺序：
 | `TEAM_ID` | 指定团队；未设置时自动解析 |
 | `SEEDANCE_DEBUG` | 默认开启，设为 `0` 关闭 |
 | `DRAMART_VISUAL_PROMPT_ID` | 指定当前账号可用的风格 ID |
-| `GENERATION_TIMEOUT_MS` | 图片及项目视频生成超时，默认 `900000` |
-| `VIDEO_GENERATION_TIMEOUT_MS` | Canvas 视频生成超时，默认 `1800000` |
+| `GENERATION_TIMEOUT_MS` | 项目分镜视频点击生成后，等待上游首次返回该分镜视频记录的上限，默认 `900000` |
 | `POLL_INTERVAL_MS` | 生成结果轮询间隔，默认 `3000` |
 | `MEDIA_TRANSFER_CONCURRENCY` | Canvas 素材传输并发数，默认 `2` |
 | `MEDIA_TRANSFER_TIMEOUT_MS` | 单个素材下载或上传阶段超时，默认 `900000` |
@@ -79,7 +78,7 @@ Chrome 查找顺序：
 - `nodejs/task-server.js`：唯一服务入口，负责认证、任务 API 和任务恢复。
 - `nodejs/`：该入口依赖的浏览器、图片、视频、调度和临时素材模块，以及对应回归测试。
 - `docs/task-api.md`：接口文档。
-- `seedance_tasks/`：运行时生成的请求、运行状态和结果。
+- `seedance_tasks/`：运行时生成的请求、运行状态和结果。请求和结果按任务提交时的北京时间日期存入 `requests/YYYY-MM-DD/` 和 `results/YYYY-MM-DD/`。
 
 ```sh
 npm test

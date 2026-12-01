@@ -49,6 +49,58 @@ function deferred() {
   return { promise, resolve };
 }
 
+test('accepted Canvas video retries query timeouts and HTTP errors until Dramart reports the result', async () => {
+  for (const status of ['done', 'failed']) {
+    let polls = 0;
+    let elapsedMs = 0;
+    const logoutChecks = [];
+    const pendingCheck = deferred();
+    const harness = createHarness({
+      options: {
+        pollIntervalMs: 3000,
+        timers: { sleep: async (ms) => { elapsedMs += ms; } },
+        onLogoutCheck: () => {
+          logoutChecks.push({ poll: polls, elapsedMs });
+          return pendingCheck.promise;
+        },
+      },
+      post: async (requestPath) => {
+        if (requestPath.endsWith('/add')) return { Result: { MediaId: 'media-output' } };
+        if (requestPath.endsWith('/create')) return { Result: { TaskIds: ['task-original'] } };
+        polls += 1;
+        if (polls === 1) throw new Error('/proxy/api/v1/tasks/video_gen/list 请求超时 (60000ms)');
+        if (polls === 2) throw new Error('/proxy/api/v1/tasks/video_gen/list HTTP 502');
+        if (polls === 3) throw new Error('/proxy/api/v1/tasks/video_gen/list HTTP 503');
+        if (polls === 4) return { Result: { Videos: [] } };
+        const terminal = polls > 610;
+        return { Result: { Videos: [{
+          ResourceId: 'media-output',
+          Status: terminal ? status : 'processing',
+          GeneratedVideos: terminal && status === 'done' ? [{ VideoUrl: 'https://cdn.test/out.mp4' }] : [],
+          FailedReason: terminal && status === 'failed' ? '上游生成失败' : '',
+        }] } };
+      },
+    });
+    const result = await harness.videoSession.runTask(`query-retry-${status}`, { prompt: 'test' });
+    pendingCheck.resolve();
+    assert.equal(result.status, status === 'done' ? 'succeeded' : 'failed');
+    assert.equal(elapsedMs, 610 * 3000);
+    assert.deepEqual(logoutChecks, [{ poll: 1, elapsedMs: 0 }, { poll: 2, elapsedMs: 3000 }]);
+    assert.equal(harness.calls.filter((call) => call.path.endsWith('/create')).length, 1);
+    const queries = harness.calls.filter((call) => call.path.endsWith('/list'));
+    assert.equal(queries.length, 611);
+    for (const call of queries) {
+      assert.deepEqual(call.body, {
+        TeamId: 'team',
+        ProjectId: 'project',
+        ScriptId: 'script',
+        Filters: { TaskIds: ['task-original'], TaskType: ['gen_video'] },
+      });
+    }
+    if (status === 'failed') assert.equal(result.failedReason, '上游生成失败');
+  }
+});
+
 test('live Seedance display names resolve to the model codes used by the canvas', () => {
   for (const model of ['doubao-seedance-2.5-flash', 'Doubao-Seedance-2.5-Flash', 'Seedance-2.5-Flash', 'ep-20261112160431-rl4w7']) {
     assert.equal(resolveCanvasVideoModel(model), 'ep-20261112160431-rl4w7');

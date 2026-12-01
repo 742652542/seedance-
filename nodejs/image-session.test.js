@@ -164,8 +164,7 @@ async function withSession(harness, callback, options = {}) {
     fs,
     tempRoot,
     pollIntervalMs: 0,
-    generationTimeoutMs: 1000,
-    timers: { now: Date.now, sleep: async () => {} },
+    timers: { sleep: async () => {} },
     // Existing session tests focus on upload/poll behavior; style discovery has dedicated coverage below.
     visualPromptId: 'realistic_modern_urban',
     getProjectName: () => '2026-11-16',
@@ -829,9 +828,12 @@ test('sync and async notification failures are logged without failing readiness 
   });
 });
 
-test('page closure after submission returns an explicit failure when shared recovery fails', async () => {
+test('page closure and a failed recovery keep polling the original image until upstream failure is confirmed', async () => {
   let currentBrowser;
   let submitCount = 0;
+  let recoveries = 0;
+  let polls = 0;
+  const logoutChecks = [];
   const first = createHarness({
     handler: async (requestPath, body, context) => {
       if (requestPath === '/proxy/api/v1/project/create') return { Result: { ProjectId: 'old-project', ScriptId: 'old-script' } };
@@ -848,8 +850,19 @@ test('page closure after submission returns an explicit failure when shared reco
     },
   });
   const replacement = createHarness({
-    handler: async (requestPath) => {
-      if (requestPath === '/proxy/api/v1/project/create') throw new Error('recovery unavailable');
+    handler: async (requestPath, body) => {
+      if (requestPath === '/proxy/api/v1/project/create') {
+        recoveries += 1;
+        if (recoveries === 1) throw new Error('recovery unavailable');
+        return { Result: { ProjectId: 'new-project', ScriptId: 'new-script' } };
+      }
+      if (requestPath === '/proxy/api/v1/tasks/image/list') {
+        assert.equal(body.ProjectId, 'old-project');
+        assert.deepEqual(body.Filters.ResourceIds, ['old-resource']);
+        polls += 1;
+        if (polls === 1) throw new Error('HTTP 502');
+        return { Result: { Items: [{ ResourceId: 'old-resource', Status: 'failed', FailedReason: 'upstream failure' }] } };
+      }
       return { Result: {} };
     },
   });
@@ -858,9 +871,15 @@ test('page closure after submission returns an explicit failure when shared reco
   await withSession(first, async (session) => {
     const result = await session.runTask('task-recovery-fails', task());
     assert.equal(result.status, 'failed');
-    assert.match(result.failedReason, /会话恢复失败.*old-project.*old-resource/i);
+    assert.equal(result.failedReason, 'upstream failure');
     assert.equal(submitCount, 1);
-  }, { getBrowser: async () => currentBrowser });
+    assert.equal(recoveries, 2);
+    assert.equal(polls, 2);
+    assert.deepEqual(logoutChecks, [1]);
+  }, {
+    getBrowser: async () => currentBrowser,
+    onLogoutCheck: () => logoutChecks.push(polls),
+  });
 });
 
 test('authentication errors invalidate the session so concurrent next callers share recovery', async () => {

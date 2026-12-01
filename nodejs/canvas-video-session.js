@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { needsLogoutCheck } from './dramart-query-error.js';
 
 const DEFAULT_TEMP_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tmp-canvas-video');
 
@@ -141,7 +142,7 @@ function isConnected(browser) {
 }
 
 function isSessionError(error) {
-  return /target closed|session closed|browser.*disconnect|protocol error|execution context was destroyed|\bHTTP (401|403)\b|unauthorized|forbidden/i.test(String(error));
+  return /target closed|session closed|browser.*disconnect|protocol error|execution context was destroyed|没有 DRAMART_AUTH_TOKEN|\bHTTP (401|403)\b|unauthorized|forbidden/i.test(String(error));
 }
 
 async function pagePost(page, requestPath, body, timeoutMs) {
@@ -165,9 +166,8 @@ async function pagePost(page, requestPath, body, timeoutMs) {
           body: JSON.stringify(body),
           signal: controller.signal,
         });
-        const data = await response.json();
-        if (!response.ok) throw new Error(`${requestPath} HTTP ${response.status}: ${JSON.stringify(data)}`);
-        return data;
+        if (!response.ok) throw new Error(`${requestPath} HTTP ${response.status}: ${await response.text()}`);
+        return await response.json();
       } catch (error) {
         if (controller.signal.aborted) throw new Error(`${requestPath} 请求超时 (${timeoutMs}ms)`);
         throw error;
@@ -211,11 +211,11 @@ function outputVideos(item) {
 export function createCanvasVideoSession(options = {}) {
   const getSession = options.getSession;
   if (typeof getSession !== 'function') throw new TypeError('getSession is required');
+  const recoverSession = options.recoverSession || getSession;
   const fetchImpl = options.fetch || globalThis.fetch;
   const fs = options.fs || nodeFs;
   const tempRoot = options.tempRoot || DEFAULT_TEMP_ROOT;
   const pollIntervalMs = options.pollIntervalMs ?? 3000;
-  const generationTimeoutMs = options.generationTimeoutMs ?? 30 * 60 * 1000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
   const transferTimeoutMs = options.transferTimeoutMs ?? 15 * 60 * 1000;
   const maxImageBytes = options.maxImageBytes ?? 50 * 1024 * 1024;
@@ -224,7 +224,7 @@ export function createCanvasVideoSession(options = {}) {
   const limitMediaTransfer = createConcurrencyLimiter(mediaTransferConcurrency);
   const createReadStream = options.createReadStream || nodeFsSync.createReadStream;
   const createWriteStream = options.createWriteStream || nodeFsSync.createWriteStream;
-  const timers = options.timers || { now: Date.now, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
+  const timers = options.timers || { sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) };
   const log = options.log || (() => {});
   const post = options.post || ((session, requestPath, body) => pagePost(session.page, requestPath, body, requestTimeoutMs));
 
@@ -437,10 +437,8 @@ export function createCanvasVideoSession(options = {}) {
   async function runTask(taskId, rawRequest, taskOptions = {}) {
     const taskDir = path.join(tempRoot, String(taskId).replace(/[^a-zA-Z0-9._-]/g, '_'));
     await fs.mkdir(taskDir, { recursive: true });
-    let session = await getSession();
-    let resourceId = '';
-    let submitted = false;
     try {
+      let session = await getSession();
       const request = normalizeCanvasVideoRequest(rawRequest, session.visualPromptId);
       if (!request.model) throw new Error(`不支持的视频模型: ${rawRequest.model || ''}`);
       if (!['reference_frame', 'head_tail_frame'].includes(request.genType)) throw new Error(`不支持的视频生成模式: ${request.genType}`);
@@ -465,7 +463,7 @@ export function createCanvasVideoSession(options = {}) {
       const refImages = images.filter(Boolean);
       const refVideos = videos.filter(Boolean);
       await notify(taskOptions.onProgress, { code: 'creating_resource', stage: '正在创建视频资源', detail: '' });
-      resourceId = await createOutputResource(session, request);
+      const resourceId = await createOutputResource(session, request);
       const headTail = requestedHeadTail;
       if (headTail && !refImages.length) throw new Error('首尾帧模式至少需要 1 张图片');
       if (headTail && refImages.length > 2) throw new Error('首尾帧模式最多支持 2 张图片');
@@ -498,7 +496,6 @@ export function createCanvasVideoSession(options = {}) {
         TaskType: 'gen_video',
         VideoMeta: videoMeta,
       });
-      submitted = true;
       const taskIds = (created.Result?.TaskIds || []).filter(Boolean);
       if (!taskIds.length) throw new Error(`创建视频任务返回缺少 TaskIds: ${JSON.stringify(created)}`);
       log(`[canvas-video.submit] task_id=${taskId} resource_id=${resourceId} images=${refImages.length} videos=${refVideos.length}`);
@@ -509,22 +506,28 @@ export function createCanvasVideoSession(options = {}) {
         scriptId: session.scriptId,
         resourceId,
       };
-      const started = timers.now();
-      while (timers.now() - started < generationTimeoutMs) {
-        let response;
+      let needsSessionRecovery = false;
+      while (true) {
+        let items;
         try {
-          response = await post(session, '/proxy/api/v1/tasks/video_gen/list', {
+          if (needsSessionRecovery) {
+            session = await recoverSession(session);
+            needsSessionRecovery = false;
+          }
+          const response = await post(session, '/proxy/api/v1/tasks/video_gen/list', {
             TeamId: pollingTarget.teamId,
             ProjectId: pollingTarget.projectId,
             ScriptId: pollingTarget.scriptId,
             Filters: { TaskIds: taskIds, TaskType: ['gen_video'] },
           });
+          items = (response.Result?.Videos || []).filter((entry) => entry?.ResourceId === pollingTarget.resourceId);
         } catch (error) {
-          if (!isSessionError(error) && !session.page?.isClosed?.() && isConnected(session.browser)) throw error;
-          session = await getSession();
+          if (needsLogoutCheck(error)) void notify(options.onLogoutCheck, error);
+          needsSessionRecovery ||= isSessionError(error) || session.page?.isClosed?.() || !isConnected(session.browser);
+          log(`[canvas-video.poll_retry] task_id=${taskId} resource_id=${resourceId} error=${String(error)}`);
+          await timers.sleep(pollIntervalMs);
           continue;
         }
-        const items = (response.Result?.Videos || []).filter((entry) => entry.ResourceId === resourceId);
         if (!items.length) {
           await timers.sleep(pollIntervalMs);
           continue;
@@ -539,10 +542,6 @@ export function createCanvasVideoSession(options = {}) {
         }
         await timers.sleep(pollIntervalMs);
       }
-      return { status: 'failed', resourceId, failedReason: '视频生成超时' };
-    } catch (error) {
-      if (submitted) return { status: 'failed', resourceId, failedReason: `视频任务已提交但结果轮询失败，未重复提交: ${String(error)}` };
-      throw error;
     } finally {
       await fs.rm(taskDir, { recursive: true, force: true }).catch((error) => log(`[canvas-video.cleanup_error] task_id=${taskId} error=${String(error)}`));
     }

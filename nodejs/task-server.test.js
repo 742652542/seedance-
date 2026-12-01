@@ -144,6 +144,13 @@ async function writeTaskJson(directory, id, data) {
   await fs.writeFile(path.join(directory, `${id}.json`), JSON.stringify(data), 'utf8');
 }
 
+function taskLogPath(root, kind, id) {
+  const [, stamp] = id.split('-');
+  const utcTime = stamp.replace(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/, '$1-$2-$3T$4:$5:$6Z');
+  const date = new Date(Date.parse(utcTime) + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return path.join(root, kind, date, `${id}.json`);
+}
+
 test('atomic JSON writes preserve old data when temp writing fails', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-server-atomic-write-'));
   const filePath = path.join(root, 'task.json');
@@ -280,9 +287,9 @@ test('startup recovery restores queued videos in persisted order and interrupts 
     writeTaskJson(runningDir, ids.image, { task_id: ids.image, action: 'generate_image', status: 'processing', created_at: 1 }),
     writeTaskJson(runningDir, ids.completed, { task_id: ids.completed, action: 'generate_video', status: 'queued', created_at: 0 }),
     writeTaskJson(requestsDir, ids.a, { prompt: 'a' }),
-    writeTaskJson(requestsDir, ids.b, { prompt: 'b' }),
+    writeTaskJson(path.join(requestsDir, '2026-09-09'), ids.b, { prompt: 'b' }),
     writeTaskJson(requestsDir, ids.completed, { prompt: 'completed' }),
-    writeTaskJson(resultsDir, ids.completed, { task_id: ids.completed, status: 'success' }),
+    writeTaskJson(path.join(resultsDir, '2026-09-09'), ids.completed, { task_id: ids.completed, status: 'success' }),
   ]);
 
   const starts = [];
@@ -305,7 +312,7 @@ test('startup recovery restores queued videos in persisted order and interrupts 
     assert.equal(app.locals.videoScheduler.queuePosition(ids.a), 0);
     assert.equal(app.locals.videoScheduler.queuePosition(ids.b), 1);
 
-    const interrupted = JSON.parse(await fs.readFile(path.join(resultsDir, `${ids.processing}.json`), 'utf8'));
+    const interrupted = await readJson(taskLogPath(root, 'results', ids.processing));
     assert.equal(interrupted.status, 'error');
     assert.match(interrupted.error, /服务重启导致任务中断；为避免重复创建集或重复提交，任务未自动重跑/);
     assert.equal(interrupted.completion_response.interrupted, true);
@@ -432,7 +439,7 @@ test('processing recovery keeps its terminal result when running-file cleanup fa
   });
   try {
     await app.locals.ready;
-    const result = JSON.parse(await fs.readFile(path.join(resultsDir, `${id}.json`), 'utf8'));
+    const result = await readJson(taskLogPath(root, 'results', id));
     assert.equal(result.status, 'error');
     assert.match(result.error, /服务重启导致任务中断/);
     await fs.access(path.join(runningDir, `${id}.json`));
@@ -636,7 +643,7 @@ test('startup recovery interrupts processing video without reading malformed req
   const app = createTaskApp({ runningDir, resultsDir, requestsDir, runTask: async () => { throw new Error('must not run'); } });
   try {
     await app.locals.ready;
-    const result = JSON.parse(await fs.readFile(path.join(resultsDir, `${id}.json`), 'utf8'));
+    const result = await readJson(taskLogPath(root, 'results', id));
     assert.equal(result.status, 'error');
     assert.match(result.error, /服务重启导致任务中断/);
   } finally {
@@ -733,7 +740,7 @@ test('image request is persisted as processing before its readiness wait settles
     const queried = await getJson(baseUrl, `/api/result/${accepted.task_id}`);
     assert.equal(queried.status, 'processing');
     assert.equal(queried.completion_response.status, 'processing');
-    const request = JSON.parse(await fs.readFile(path.join(root, 'requests', `${accepted.task_id}.json`), 'utf8'));
+    const request = await readJson(taskLogPath(root, 'requests', accepted.task_id));
     assert.equal(request.model, 'ep-20260709194802-qsvc2');
     assert.equal(request.model_name, 'Doubao-Seedream-5.0-Pro');
     ready.resolve();
@@ -748,7 +755,7 @@ test('Seedream 5.5 aliases and code route to images with the matching model and 
         for (const resolution of [undefined, '1k', '1.5k', '2k']) {
           const accepted = await postAsk(baseUrl, { model, resolution, prompt: 'test', images: ['https://cdn.test/ref.png'] });
           assert.equal(accepted.status, 'processing');
-          const request = await readJson(path.join(root, 'requests', `${accepted.task_id}.json`));
+          const request = await readJson(taskLogPath(root, 'requests', accepted.task_id));
           assert.equal(request.model, 'ep-20261112220042-6vzbt');
           assert.equal(request.model_name, 'Seedream-5.5');
           assert.equal(request.resolution, !resolution || resolution === '1k' ? '1.5k' : resolution);
@@ -769,7 +776,7 @@ test('image API persists model-specific auto ratios for Pro and 5.5', async () =
         for (const ratioField of ['ratio', 'aspect_ratio', 'ratios']) {
           const accepted = await postAsk(baseUrl, { model, [ratioField]: 'auto', prompt: 'test', images: ['https://cdn.test/ref.png'] });
           assert.equal(accepted.status, 'processing');
-          const request = await readJson(path.join(root, 'requests', `${accepted.task_id}.json`));
+          const request = await readJson(taskLogPath(root, 'requests', accepted.task_id));
           const running = await readJson(path.join(root, 'running', `${accepted.task_id}.json`));
           assert.equal(request.ratio, expected);
           assert.equal(running.payload.ratio, expected);
@@ -783,7 +790,7 @@ test('explicit 4.5 image code infers its matching model name in workflow request
   const ready = deferred();
   await withServer(async () => ready.promise, async (baseUrl, root) => {
     const accepted = await postAsk(baseUrl, imageBody({ model: 'ep-20260318141930-4mnvw' }));
-    const request = JSON.parse(await fs.readFile(path.join(root, 'requests', `${accepted.task_id}.json`), 'utf8'));
+    const request = await readJson(taskLogPath(root, 'requests', accepted.task_id));
     assert.equal(request.model, 'ep-20260318141930-4mnvw');
     assert.equal(request.model_name, 'Doubao-Seedream-4.5');
     ready.resolve();
@@ -806,6 +813,54 @@ test('wait_for_completion image responses keep each local task_id and result', a
     assert.notEqual(first.result.task_id, second.result.task_id);
     assert.deepEqual(first.result.data, ['https://cdn.test/first.png']);
     assert.deepEqual(second.result.data, ['https://cdn.test/second.png']);
+  });
+});
+
+test('task logs use the Beijing submission date across midnight and legacy results remain readable', async (t) => {
+  let clock = Date.parse('2026-12-01T15:59:59Z');
+  t.mock.method(Date, 'now', () => clock);
+  const finishFirst = deferred();
+  const firstWritten = deferred();
+  const mediaUrl = 'https://cdn.test/first.png';
+  const oldId = 'dramart-20261201100000-aaaaa';
+  await withServer(async (id, _requestPath, body, action, context) => {
+    if (body.prompt === 'second') throw new Error('upstream failed');
+    try {
+      await finishFirst.promise;
+      const item = { GeneratedResource: { ImagesInfo: [{ HighResolutionUrl: mediaUrl }] } };
+      await context.writeJson(context.resultPath, context.buildResultData('success', id, item, item, '', '', null, action));
+      await fs.rm(context.runningPath, { force: true });
+      firstWritten.resolve();
+    } catch (error) {
+      firstWritten.reject(error);
+      throw error;
+    }
+  }, async (baseUrl, root) => {
+    try {
+      const first = await postAsk(baseUrl, imageBody({ prompt: 'first' }));
+      assert.equal(first.status, 'processing');
+      assert.equal((await readJson(path.join(root, 'requests', '2026-12-01', `${first.task_id}.json`))).prompt, 'first');
+
+      clock = Date.parse('2026-12-01T16:00:00Z');
+      const second = await postAsk(baseUrl, imageBody({ prompt: 'second', wait_for_completion: true }));
+      assert.equal(second.result.status, 'error');
+      assert.equal((await readJson(path.join(root, 'requests', '2026-12-02', `${second.result.task_id}.json`))).prompt, 'second');
+      assert.match((await readJson(path.join(root, 'results', '2026-12-02', `${second.result.task_id}.json`))).error, /upstream failed/);
+
+      finishFirst.resolve();
+      await withDeadline(firstWritten.promise, 'first result was not written');
+      const firstResult = await readJson(path.join(root, 'results', '2026-12-01', `${first.task_id}.json`));
+      assert.equal(firstResult.status, 'success');
+      assert.deepEqual((await fs.readdir(path.join(root, 'results'))).sort(), ['2026-12-01', '2026-12-02']);
+      assert.equal((await getJson(baseUrl, `/api/result/${first.task_id}`)).result.status, 'success');
+      assert.equal((await getJson(baseUrl, `/api/files/${first.task_id}`)).result.cdn_url, mediaUrl);
+
+      await writeTaskJson(path.join(root, 'results'), oldId, { ...firstResult, task_id: oldId });
+      assert.equal((await getJson(baseUrl, `/api/result/${oldId}`)).result.task_id, oldId);
+      assert.equal((await getJson(baseUrl, `/api/files/${oldId}`)).result.cdn_url, mediaUrl);
+    } finally {
+      finishFirst.resolve();
+    }
   });
 });
 
@@ -1165,7 +1220,7 @@ test('fatal rejection waits for pending prepared persistence before writing the 
 
     lifecycle.reject(fatal);
     await new Promise(setImmediate);
-    assert.equal(await fs.access(path.join(root, 'results', `${first.task_id}.json`)).then(() => true, () => false), false);
+    assert.equal(await fs.access(taskLogPath(root, 'results', first.task_id)).then(() => true, () => false), false);
     assert.deepEqual(starts, [first.task_id]);
 
     persistGate.resolve();
@@ -1422,7 +1477,7 @@ test('task failure after terminal result persistence does not overwrite the succ
     assert.equal(response.result.status, 'success');
     assert.deepEqual(response.result.data, ['https://cdn.test/preserved.png']);
 
-    const persisted = JSON.parse(await fs.readFile(path.join(root, 'results', `${response.result.task_id}.json`), 'utf8'));
+    const persisted = await readJson(taskLogPath(root, 'results', response.result.task_id));
     assert.equal(persisted.status, 'success');
     assert.equal(persisted.error, '');
     await assert.rejects(fs.access(path.join(root, 'running', `${response.result.task_id}.json`)), { code: 'ENOENT' });
@@ -2216,20 +2271,28 @@ test('authentication gate shares one login recovery across concurrent callers', 
 
 test('periodic logout check leaves a healthy Canvas alone and shares detected login recovery', async () => {
   const detected = deferred();
+  const reopening = deferred();
+  const finishReopen = deferred();
   let authenticated = false;
   let loggedOut = false;
   let loginCalls = 0;
   let reopenCalls = 0;
+  let probes = 0;
   const gate = createAuthenticationGate({
-    isLoggedOut: async () => loggedOut && detected.promise,
+    isLoggedOut: async () => {
+      probes += 1;
+      return loggedOut && detected.promise;
+    },
     verify: async () => authenticated,
     login: async () => { loginCalls += 1; authenticated = true; },
     sleep: async () => {},
     pollIntervalMs: 0,
   });
-  const reopen = () => {
+  const reopen = async () => {
     assert.equal(authenticated, true);
     reopenCalls += 1;
+    reopening.resolve();
+    await finishReopen.promise;
   };
 
   await gate.checkForLogout(reopen);
@@ -2241,6 +2304,10 @@ test('periodic logout check leaves a healthy Canvas alone and shares detected lo
   const task = gate.ensure();
   await gate.checkForLogout(reopen);
   detected.resolve(true);
+  await reopening.promise;
+  await gate.checkForLogout(reopen);
+  assert.equal(probes, 2);
+  finishReopen.resolve();
   await Promise.all([periodic, task]);
   assert.equal(loginCalls, 1);
   assert.equal(reopenCalls, 1);

@@ -1,6 +1,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 const TASK_STARTED_PREFIX = 'TASK_STARTED ';
+export const VIDEO_LOGOUT_CHECK_SIGNAL = 'TASK_CHECK_LOGOUT';
 
 export async function runVideoChild({
   spawnImpl,
@@ -10,6 +11,7 @@ export async function runVideoChild({
   preparationTimeoutMs,
   terminationTimeoutMs = 5000,
   onPrepared,
+  onLogoutCheck,
 }) {
   const child = spawnImpl(command, args, options);
 
@@ -102,7 +104,12 @@ export async function runVideoChild({
     }
 
     function processLine(line) {
-      if (settled || terminationError || signalSeen || !line.startsWith(TASK_STARTED_PREFIX)) return;
+      if (settled || terminationError) return;
+      if (signalSeen && line === VIDEO_LOGOUT_CHECK_SIGNAL) {
+        Promise.resolve().then(() => onLogoutCheck?.()).catch(() => {});
+        return;
+      }
+      if (signalSeen || !line.startsWith(TASK_STARTED_PREFIX)) return;
       signalSeen = true;
 
       let context;

@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
-import { runVideoChild } from './video-child-runner.js';
+import { runVideoChild, VIDEO_LOGOUT_CHECK_SIGNAL } from './video-child-runner.js';
 import { createVideoPreparationScheduler } from './video-preparation-scheduler.js';
 
 function deferred() {
@@ -76,6 +76,29 @@ function observeSettlement(promise) {
   );
   return state;
 }
+
+test('a prepared child can request an immediate logout check while generation is still running', async () => {
+  const harness = createHarness();
+  const startedCheck = deferred();
+  const pendingCheck = deferred();
+  let checkCalls = 0;
+  const runPromise = run(harness, {
+    onLogoutCheck: () => {
+      checkCalls += 1;
+      startedCheck.resolve();
+      return pendingCheck.promise;
+    },
+  });
+  harness.child.stdout.write(`${VIDEO_LOGOUT_CHECK_SIGNAL}\n`);
+  harness.child.stdout.write(startLine());
+  harness.child.stdout.write(VIDEO_LOGOUT_CHECK_SIGNAL.slice(0, 8));
+  harness.child.stdout.write(`${VIDEO_LOGOUT_CHECK_SIGNAL.slice(8)}\n`);
+  await startedCheck.promise;
+  assert.equal(checkCalls, 1);
+  harness.child.emit('close', 0);
+  assert.equal((await runPromise).exitCode, 0);
+  pendingCheck.resolve();
+});
 
 test('reports preparation before final completion and collects all output', async () => {
   const harness = createHarness();

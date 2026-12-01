@@ -57,6 +57,9 @@ const DEFAULT_IMAGE_MODEL = 'ep-20260709194802-qsvc2';
 const SERVICE_VISUAL_PROMPT_ID = String(process.env.DRAMART_VISUAL_PROMPT_ID || '').trim();
 const VIDEO_PREPARATION_TIMEOUT_MS = Number(process.env.VIDEO_PREPARATION_TIMEOUT_MS || 5 * 60 * 1000);
 const FIXED_VIEWPORT = { width: 1920, height: 920 };
+const TASK_LOG_DATE_FORMAT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
 
 let browserConnection = null;
 let standbyPage = null;
@@ -73,6 +76,22 @@ function now() {
 
 function taskFile(dir, taskId) {
   return path.join(dir, `${taskId}.json`);
+}
+
+function datedTaskFile(dir, id) {
+  const timestamp = /^dramart-(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})-/.exec(id);
+  if (!timestamp) return taskFile(dir, id);
+  const [, year, month, day, hour, minute, second] = timestamp;
+  const createdAt = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second}Z`);
+  if (Number.isNaN(createdAt.getTime())) return taskFile(dir, id);
+  const localDate = Object.fromEntries(TASK_LOG_DATE_FORMAT.formatToParts(createdAt).map(({ type, value }) => [type, value]));
+  return taskFile(path.join(dir, `${localDate.year}-${localDate.month}-${localDate.day}`), id);
+}
+
+async function prepareDatedTaskFile(dir, id) {
+  const filePath = datedTaskFile(dir, id);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  return filePath;
 }
 
 export async function writeJson(filePath, data, fsImpl = fs) {
@@ -99,8 +118,8 @@ export async function readJson(filePath) {
   return JSON.parse(await fs.readFile(filePath, 'utf8'));
 }
 
-function taskId() {
-  return `dramart-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 7)}`;
+function taskId(createdAt) {
+  return `dramart-${createdAt.toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
 function taskAction(body, payload) {
@@ -229,6 +248,7 @@ export function createStandbyBrowserManager(options) {
 
 export function createAuthenticationGate(options) {
   let waiting = null;
+  let checkingLogout = false;
 
   async function waitForAuthentication() {
     while (true) {
@@ -263,20 +283,25 @@ export function createAuthenticationGate(options) {
 
   return {
     ensure,
-    checkForLogout(onRecovered) {
-      if (waiting) return Promise.resolve();
-      return start(async () => {
-        try {
-          if (!await options.isLoggedOut()) return false;
-        } catch (error) {
-          options.log?.(`[auth.logout_check_failed] error=${String(error)}`);
-          return false;
-        }
-        await waitForAuthentication();
-        return true;
-      }).then((recovered) => {
-        if (recovered) return onRecovered();
-      });
+    async checkForLogout(onRecovered) {
+      if (waiting || checkingLogout) return;
+      checkingLogout = true;
+      try {
+        const recovered = await start(async () => {
+          try {
+            options.log?.('[auth.logout_check] checking Dramart login');
+            if (!await options.isLoggedOut()) return false;
+          } catch (error) {
+            options.log?.(`[auth.logout_check_failed] error=${String(error)}`);
+            return false;
+          }
+          await waitForAuthentication();
+          return true;
+        });
+        if (recovered) await onRecovered();
+      } finally {
+        checkingLogout = false;
+      }
     },
   };
 }
@@ -437,6 +462,17 @@ export async function ensureAuthenticated() {
   return currentTeamId;
 }
 
+async function checkDramartLogout() {
+  try {
+    await authenticationGate.checkForLogout(async () => {
+      debugLog('[auth.logout_recovered] reopening shared Canvas');
+      await imageSession.reopen();
+    });
+  } catch (error) {
+    debugLog(`[auth.canvas_reopen_failed] error=${String(error)}`);
+  }
+}
+
 const imageTaskStatusPanel = createImageTaskStatusPanel({
   log: debugLog,
   setTimeout: (callback, delay) => {
@@ -466,9 +502,9 @@ const imageSession = createImageSessionWithStatusPanel(imageTaskStatusPanel, { s
   },
   getTeamId: async (page) => currentTeamId || resolveDramartTeamId(page, CONFIGURED_TEAM_ID),
   getKnownTeamId: () => currentTeamId,
+  onLogoutCheck: checkDramartLogout,
   fetch,
   fs,
-  generationTimeoutMs: Number(process.env.GENERATION_TIMEOUT_MS || 15 * 60 * 1000),
   pollIntervalMs: Number(process.env.POLL_INTERVAL_MS || 3000),
   visualPromptId: SERVICE_VISUAL_PROMPT_ID,
   log: debugLog,
@@ -476,9 +512,10 @@ const imageSession = createImageSessionWithStatusPanel(imageTaskStatusPanel, { s
 
 const canvasVideoSession = createCanvasVideoSession({
   getSession: () => imageSession.ensureReady(),
+  recoverSession: imageSession.recoverSession,
+  onLogoutCheck: checkDramartLogout,
   fetch,
   fs,
-  generationTimeoutMs: Number(process.env.VIDEO_GENERATION_TIMEOUT_MS || 30 * 60 * 1000),
   pollIntervalMs: Number(process.env.POLL_INTERVAL_MS || 3000),
   transferTimeoutMs: Number(process.env.MEDIA_TRANSFER_TIMEOUT_MS || 15 * 60 * 1000),
   mediaTransferConcurrency: Number(process.env.MEDIA_TRANSFER_CONCURRENCY || 2),
@@ -956,7 +993,7 @@ export async function createMarkedTaskPage(browser, marker) {
 
 export async function runDramartTask(id, requestPath, body, action = 'generate_video', taskOptions = {}) {
   const runningPath = taskOptions.runningPath || taskFile(RUNNING_DIR, id);
-  const resultPath = taskOptions.resultPath || taskFile(RESULTS_DIR, id);
+  const resultPath = taskOptions.resultPath || await prepareDatedTaskFile(RESULTS_DIR, id);
   if (action === 'generate_image') {
     const imageTaskRunner = taskOptions.imageTaskRunner || runImageTask;
     return imageTaskRunner(id, requestPath, body, action, { runningPath, resultPath, ...taskOptions });
@@ -990,6 +1027,7 @@ export async function runDramartTask(id, requestPath, body, action = 'generate_v
       windowsHide: true,
     },
     preparationTimeoutMs: VIDEO_PREPARATION_TIMEOUT_MS,
+    onLogoutCheck: checkDramartLogout,
     onPrepared: async (context) => {
       taskContext = context;
       await taskOptions.onPrepared?.(context);
@@ -1224,22 +1262,25 @@ async function readPersistedJson(filePath) {
   try {
     return await appReadJson(filePath);
   } catch (error) {
+    if (isMissing(error)) throw error;
     throw new Error(`读取持久化任务 JSON 失败 ${filePath}: ${String(error)}`, { cause: error });
+  }
+}
+
+async function readTaskLog(dir, id, read = appReadJson) {
+  const candidates = new Set([datedTaskFile(dir, id), taskFile(dir, id)]);
+  for (const filePath of candidates) {
+    try {
+      return { filePath, data: await read(filePath) };
+    } catch (error) {
+      if (!isMissing(error)) throw error;
+    }
   }
 }
 
 async function initializePersistedTasks() {
   await Promise.all([appRunningDir, appResultsDir, appRequestsDir].map((dir) => fs.mkdir(dir, { recursive: true })));
-  const [runningEntries, resultEntries, requestEntries] = await Promise.all([
-    fs.readdir(appRunningDir, { withFileTypes: true }),
-    fs.readdir(appResultsDir, { withFileTypes: true }),
-    fs.readdir(appRequestsDir, { withFileTypes: true }),
-  ]);
-  const jsonFileNames = (entries) => new Set(entries
-    .filter((entry) => entry.isFile() && path.extname(entry.name) === '.json')
-    .map((entry) => entry.name));
-  const resultFiles = jsonFileNames(resultEntries);
-  const requestFiles = jsonFileNames(requestEntries);
+  const runningEntries = await fs.readdir(appRunningDir, { withFileTypes: true });
   const queued = [];
 
   for (const entry of runningEntries) {
@@ -1261,16 +1302,13 @@ async function initializePersistedTasks() {
       : record?.action;
     if (!['generate_video', 'generate_video_project'].includes(recoveredAction)) continue;
 
-    const fileName = entry.name;
-    const resultPath = path.join(appResultsDir, fileName);
-    const requestPath = path.join(appRequestsDir, fileName);
-    if (resultFiles.has(fileName)) {
-      await readPersistedJson(resultPath);
+    if (await readTaskLog(appResultsDir, id, readPersistedJson)) {
       await cleanupRunningTask({ id, runningPath });
       continue;
     }
 
     if (record.status === 'processing') {
+      const resultPath = await prepareDatedTaskFile(appResultsDir, id);
       const resultData = buildResultData(
         'error',
         id,
@@ -1290,17 +1328,17 @@ async function initializePersistedTasks() {
     }
 
     if (record.status === 'queued') {
-      if (!requestFiles.has(fileName)) {
-        throw new Error(`恢复 queued 视频任务失败：请求文件索引中缺少 ${fileName}`);
+      const requestLog = await readTaskLog(appRequestsDir, id, readPersistedJson);
+      if (!requestLog) {
+        throw new Error(`恢复 queued 视频任务失败：缺少请求文件 ${entry.name}`);
       }
-      const request = await readPersistedJson(requestPath);
       queued.push({
         id,
-        requestPath,
-        body: { ...request, action: recoveredAction },
+        requestPath: requestLog.filePath,
+        body: { ...requestLog.data, action: recoveredAction },
         action: recoveredAction,
         runningPath,
-        resultPath,
+        resultPath: await prepareDatedTaskFile(appResultsDir, id),
         createdAt: Number(record.created_at) || 0,
       });
     }
@@ -1348,9 +1386,13 @@ app.post('/api/ask', asyncRoute(async (req, res) => {
 
   debugLog(`[/api/ask] received payload=${JSON.stringify(action === 'generate_image' ? imagePayloadSummary(payload) : payloadSummary(payload))} wait_for_completion=${Boolean(req.body?.wait_for_completion)}`);
 
-  const id = taskId();
+  const createdAt = new Date(Date.now());
+  const id = taskId(createdAt);
   const workflowRequest = action === 'generate_image' ? requestForImageWorkflow(payload, req.body || {}) : requestForWorkflow(payload);
-  const requestPath = taskFile(appRequestsDir, id);
+  const [requestPath, resultPath] = await Promise.all([
+    prepareDatedTaskFile(appRequestsDir, id),
+    prepareDatedTaskFile(appResultsDir, id),
+  ]);
   await appWriteJson(requestPath, workflowRequest);
 
   const taskRecord = {
@@ -1360,7 +1402,7 @@ app.post('/api/ask', asyncRoute(async (req, res) => {
     debug_task_id: id,
     model: payload.model,
     payload,
-    created_at: now(),
+    created_at: Math.floor(createdAt.getTime() / 1000),
     updated_at: now(),
     completion_response: { task_id: id, debug_task_id: id, status: action === 'generate_video_project' ? 'queued' : 'processing' },
   };
@@ -1376,7 +1418,7 @@ app.post('/api/ask', asyncRoute(async (req, res) => {
     body: req.body || {},
     action,
     runningPath: taskFile(appRunningDir, id),
-    resultPath: taskFile(appResultsDir, id),
+    resultPath,
   };
   const runPromise = observeTask(runItem, action === 'generate_video_project'
     ? videoScheduler.enqueue(runItem)
@@ -1416,7 +1458,7 @@ app.post('/api/ask', asyncRoute(async (req, res) => {
   debugLog(`[/api/ask] completed_sync task_id=${id}`);
   if (fallbackResult) return res.json(buildCompletedResponse(fallbackResult));
   try {
-    return res.json(buildCompletedResponse(await appReadJson(taskFile(appResultsDir, id))));
+    return res.json(buildCompletedResponse(await appReadJson(resultPath)));
   } catch (error) {
     return res.json(buildCompletedResponse(buildResultData('error', id, '', { exception: String(error) }, String(error), '', null, action)));
   }
@@ -1434,15 +1476,9 @@ app.use(['/api/result/:task_id', '/api/files/:task_id'], (req, res, next) => {
 app.get('/api/result/:task_id', asyncRoute(async (req, res) => {
   const id = req.params.task_id;
   debugLog(`[/api/result] task_id=${id}`);
-  const resultPath = taskFile(appResultsDir, id);
   const runningPath = taskFile(appRunningDir, id);
 
-  let resultData;
-  try {
-    resultData = await appReadJson(resultPath);
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-  }
+  const resultData = (await readTaskLog(appResultsDir, id))?.data;
   if (resultData) {
     debugLog(`[/api/result] cached_completed task_id=${id} status=${resultData.status}`);
     return res.json(buildCompletedResponse(resultData));
@@ -1468,18 +1504,19 @@ app.get('/api/result/:task_id', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/files/:task_id', asyncRoute(async (req, res) => {
-  debugLog(`[/api/files] task_id=${req.params.task_id}`);
-  const resultPath = taskFile(appResultsDir, req.params.task_id);
-  try {
-    const resultData = await appReadJson(resultPath);
+  const id = req.params.task_id;
+  debugLog(`[/api/files] task_id=${id}`);
+  const resultLog = await readTaskLog(appResultsDir, id);
+  if (resultLog) {
+    const resultData = resultLog.data;
     const mediaUrl = extractVideoUrl(resultData.data) || resultData.video_url || extractImageUrl(resultData.data) || resultData.image_url || '';
     if (resultData.status === 'success' && mediaUrl) {
-      debugLog(`[/api/files] completed task_id=${req.params.task_id} cdn_url=${mediaUrl}`);
+      debugLog(`[/api/files] completed task_id=${id} cdn_url=${mediaUrl}`);
       return res.json({
         status: 'completed',
         result: {
           type: 'download_complete',
-          task_id: req.params.task_id,
+          task_id: id,
           cdn_url: mediaUrl,
           file_type: 'cdn_url',
           updated_at: resultData.updated_at,
@@ -1487,13 +1524,11 @@ app.get('/api/files/:task_id', asyncRoute(async (req, res) => {
         completion_response: resultData.completion_response,
       });
     }
-    debugLog(`[/api/files] failed task_id=${req.params.task_id} status=${resultData.status} error=${resultData.error || ''}`);
+    debugLog(`[/api/files] failed task_id=${id} status=${resultData.status} error=${resultData.error || ''}`);
     return res.json({ status: 'failed', result: resultData, completion_response: resultData.completion_response });
-  } catch (error) {
-    if (!isMissing(error)) throw error;
-    debugLog(`[/api/files] processing_or_missing task_id=${req.params.task_id}`);
-    return res.json({ status: 'processing', message: '文件生成中或不存在', completion_response: null });
   }
+  debugLog(`[/api/files] processing_or_missing task_id=${id}`);
+  return res.json({ status: 'processing', message: '文件生成中或不存在', completion_response: null });
 }));
 
 app.get('/health', (req, res) => {
@@ -1513,21 +1548,7 @@ export function listenTaskApp(taskApp, options = {}) {
 }
 
 function startLogoutMonitor(server) {
-  let checking = false;
-  const timer = setInterval(async () => {
-    if (checking) return;
-    checking = true;
-    try {
-      await authenticationGate.checkForLogout(async () => {
-        debugLog('[auth.logout_recovered] reopening shared Canvas');
-        await imageSession.reopen();
-      });
-    } catch (error) {
-      debugLog(`[auth.canvas_reopen_failed] error=${String(error)}`);
-    } finally {
-      checking = false;
-    }
-  }, LOGOUT_CHECK_INTERVAL_MS);
+  const timer = setInterval(checkDramartLogout, LOGOUT_CHECK_INTERVAL_MS);
   timer.unref();
   server.once('close', () => clearInterval(timer));
 }

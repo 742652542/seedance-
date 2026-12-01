@@ -26,7 +26,7 @@ Seedance 是 Node.js 服务。Express 接收并记录任务，Puppeteer 控制�
 ## 从请求到结果
 
 1. `startTaskServer()` 等待任务文件夹初始化和遗留任务检查，然后监听 HTTP 并在后台预加载共享 Canvas。
-2. `POST /api/ask` 经 Express JSON 解析、请求转换、动作选择和参数校验后，写入 `requests` 与 `running`。通常随即返回本地任务 ID。
+2. `POST /api/ask` 经 Express JSON 解析、请求转换、动作选择和参数校验后，将请求写入 `requests` 的北京时间日期目录，运行记录写入 `running`。结果使用同一提交日期归档。通常随即返回本地任务 ID。
 3. 后台执行拿到 Chrome 运行时租约，也就是活动任务计数中的一个名额，再等待 Dramart 登录。生图和 Canvas 视频直接进入各自会话。项目视频先进入准备队列，由父进程启动带页面标记的独立子进程。
 4. 处理器先写 `results`，再尽力删除对应 `running` 文件。查询优先读终态结果。客户端查询、服务内部轮询 Dramart 和浏览器状态面板各有自己的用途和数据。
 

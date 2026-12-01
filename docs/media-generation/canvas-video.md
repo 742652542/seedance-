@@ -18,4 +18,4 @@
 
 - [Canvas 视频会话](../../nodejs/canvas-video-session.js) 复用生图准备好的登录页面和当天项目。普通素材下载或复制到任务临时目录，经上传及资源登记后组成上游引用。远程素材流式写盘，上传也走流。远程和本地文件以及 Data URL 分支默认大小限制为图片 50 MiB、视频 500 MiB。限流覆盖整个共享视频会话，默认同时处理两个素材。
 - 每个任务创建自己的输出 `ResourceId`，提交 `/tasks/video_gen/create` 后使用返回的 `TaskIds` 查询。阶段和结果也显示在 [共享状态面板](image-generation.md#浏览器进度)。页面异常时，会话尝试恢复查询，已提交任务使用原任务 ID。
-- 若一直卡在素材阶段，依次检查输入有效性、下载大小限制、上游素材登记错误和 [传输配置](../operations/runtime-and-data.md#环境变量)。没有返回 `TaskIds` 或生成轮询超时会作为任务失败返回。项目、集或分镜相关排查见 [项目分镜视频](project-video.md)。
+- 若一直卡在素材阶段，依次检查输入有效性、下载大小限制、上游素材登记错误和 [传输配置](../operations/runtime-and-data.md#环境变量)。提交响应缺少 `TaskIds` 时会报告错误。收到 `TaskIds` 后，查询超时或 HTTP 502 等错误会记录为 `[canvas-video.poll_retry]`，并继续用原编号查询，直到上游返回终态。项目、集或分镜相关排查见 [项目分镜视频](project-video.md)。

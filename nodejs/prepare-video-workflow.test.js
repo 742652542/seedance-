@@ -14,7 +14,39 @@ import {
   summarizeVideoConfigPanelSnapshot,
   uploadImages,
   videoConfigMatches,
+  waitForGenerationResult,
 } from './prepare-video-workflow.js';
+
+test('project video keeps polling the confirmed shot past the initial confirmation timeout', async () => {
+  let elapsedMs = 0;
+  const logoutChecks = [];
+  const latestVideo = { ShotId: 'original-shot', Status: 'processing' };
+  const responses = [
+    new Error('HTTP 502'),
+    { status: 'processing', latestVideo },
+    new Error('request timed out'),
+    { status: 'processing', latestVideo: null },
+    { status: 'succeeded', latestVideo: { ...latestVideo, Status: 'done' } },
+  ];
+  const page = {
+    async evaluate(_query, target) {
+      assert.deepEqual(target, { teamId: 'team', projectId: 'project', shotId: 'original-shot' });
+      const next = responses.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    },
+  };
+  const result = await waitForGenerationResult(page, { TeamId: 'team', ProjectId: 'project', ShotId: 'original-shot' }, {
+    now: () => elapsedMs,
+    sleep: async (ms) => { elapsedMs += ms; },
+    confirmationTimeoutMs: 6000,
+    log: () => {},
+    onLogoutCheck: () => logoutChecks.push(elapsedMs),
+  });
+  assert.equal(result.status, 'succeeded');
+  assert.equal(elapsedMs, 12000);
+  assert.deepEqual(logoutChecks, [0, 6000]);
+});
 
 test('video config opener recognizes a current mov summary before changing it to mp4', () => {
   assert.equal(isVideoConfigSummaryText('5s | 720p | 1个 | mov'), true);

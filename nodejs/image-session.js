@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveDramartTeamId } from './dramart-team.js';
 import { DEFAULT_VISUAL_PROMPT_ID, resolveDramartVisualPromptId } from './dramart-style.js';
+import { needsLogoutCheck } from './dramart-query-error.js';
 
 const DEFAULT_TEMP_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tmp-upload-images');
 export const IMAGE_ASPECT_RATIOS = new Set(['1:1', '3:2', '2:3', '3:4', '4:3', '4:5', '5:4', '16:9', '9:16', '21:9']);
@@ -145,9 +146,8 @@ async function pagePost(page, requestPath, body, timeoutMs) {
           body: JSON.stringify(body),
           signal: controller.signal,
         });
-        const data = await response.json();
-        if (!response.ok) throw new Error(`${requestPath} HTTP ${response.status}: ${JSON.stringify(data)}`);
-        return data;
+        if (!response.ok) throw new Error(`${requestPath} HTTP ${response.status}: ${await response.text()}`);
+        return await response.json();
       } catch (error) {
         if (controller.signal.aborted) throw new Error(`${requestPath} 请求超时 (${timeoutMs}ms)`);
         throw error;
@@ -210,11 +210,9 @@ export function createImageSession(options = {}) {
   const configuredVisualPromptId = options.visualPromptId ?? process.env.DRAMART_VISUAL_PROMPT_ID ?? '';
   const tempRoot = options.tempRoot || DEFAULT_TEMP_ROOT;
   const pollIntervalMs = options.pollIntervalMs ?? 3000;
-  const generationTimeoutMs = options.generationTimeoutMs ?? 15 * 60 * 1000;
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
   const maxImageBytes = options.maxImageBytes ?? 50 * 1024 * 1024;
   const timers = options.timers || {
-    now: Date.now,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   };
   const log = options.log || (() => {});
@@ -339,6 +337,10 @@ export function createImageSession(options = {}) {
     return ensureReady(invalidate());
   }
 
+  function recoverSession(previousSession) {
+    return ensureReady(invalidate(previousSession.generation));
+  }
+
   async function materializeImage(value, index, taskDir) {
     if (!value) return null;
     const trimmed = String(value).trim();
@@ -418,8 +420,6 @@ export function createImageSession(options = {}) {
     const taskDir = path.join(tempRoot, String(taskId).replace(/[^a-zA-Z0-9._-]/g, '_'));
     await fs.mkdir(taskDir, { recursive: true });
     let sessionState;
-    let resourceId = '';
-    let submitted = false;
     try {
       sessionState = await ensureReady();
       const request = normalizeRequest(rawRequest, sessionState.visualPromptId);
@@ -444,7 +444,7 @@ export function createImageSession(options = {}) {
         SourceType: 'generated',
         Image: { Name: request.title || '图片1' },
       }, requestTimeoutMs);
-      resourceId = generated.Result?.ImageId;
+      const resourceId = generated.Result?.ImageId;
       if (!resourceId) throw new Error(`创建生图资源返回缺少 ImageId: ${JSON.stringify(generated)}`);
       await notify(taskOptions.onProgress, { code: 'submitting', stage: '正在提交图片生成', detail: generationDetail }, 'progress_callback');
       await pagePost(sessionState.page, '/proxy/api/v1/tasks/image/generate', {
@@ -463,7 +463,6 @@ export function createImageSession(options = {}) {
         }],
         ParsedPrompt: { StyleId: request.styleId },
       }, requestTimeoutMs);
-      submitted = true;
       await notify(taskOptions.onProgress, { code: 'generating', stage: '图片生成中', detail: generationDetail }, 'progress_callback');
       const pollingTarget = {
         teamId: sessionState.teamId,
@@ -473,11 +472,18 @@ export function createImageSession(options = {}) {
       };
       log(`[image-session.submit] task_id=${taskId} resource_id=${resourceId} ratio=${request.ratio}`);
 
-      const started = timers.now();
-      while (timers.now() - started < generationTimeoutMs) {
-        let listResult;
+      let recoveryError;
+      while (true) {
+        let item;
         try {
-          listResult = await pagePost(sessionState.page, '/proxy/api/v1/tasks/image/list', {
+          if (recoveryError) {
+            const recovered = await recoverSession(sessionState);
+            log(`[image-session.poll_recover] task_id=${taskId} resource_id=${resourceId} old_project_id=${pollingTarget.projectId} mounted_project_id=${recovered.projectId} reason=${recoveryReason(recoveryError)}`);
+            sessionState = recovered;
+            recoveryError = undefined;
+            await notify(taskOptions.onProgress, { code: 'generating', stage: '图片生成中', detail: generationDetail }, 'progress_callback');
+          }
+          const listResult = await pagePost(sessionState.page, '/proxy/api/v1/tasks/image/list', {
             TeamId: pollingTarget.teamId,
             ProjectId: pollingTarget.projectId,
             ScriptId: pollingTarget.scriptId,
@@ -485,23 +491,17 @@ export function createImageSession(options = {}) {
             PageSize: 1,
             Filters: { ResourceType: 'image', ResourceIds: [pollingTarget.resourceId] },
           }, requestTimeoutMs);
+          item = listResult.Result?.Items?.find((candidate) => candidate?.ResourceId === resourceId);
         } catch (error) {
-          if (!isSessionError(error) && !isAuthenticationError(error) && !sessionState.page.isClosed() && isConnected(sessionState.browser)) throw error;
-          const oldProjectId = pollingTarget.projectId;
-          await notify(taskOptions.onProgress, { code: 'recovering_session', stage: '正在恢复生图会话', detail: '' }, 'progress_callback');
-          invalidate(sessionState.generation);
-          let recovered;
-          try {
-            recovered = await ensureReady();
-          } catch (recoveryError) {
-            return { status: 'failed', resourceId, failedReason: `图片任务已提交，但会话恢复失败；旧项目 ${oldProjectId} 的资源 ${resourceId} 无法继续查询: ${String(recoveryError)}` };
+          if (needsLogoutCheck(error)) void notify(options.onLogoutCheck, error, 'logout_check_callback');
+          if (!recoveryError && (isSessionError(error) || isAuthenticationError(error) || sessionState.page.isClosed() || !isConnected(sessionState.browser))) {
+            recoveryError = error;
+            await notify(taskOptions.onProgress, { code: 'recovering_session', stage: '正在恢复生图会话', detail: '' }, 'progress_callback');
           }
-          log(`[image-session.poll_recover] task_id=${taskId} resource_id=${resourceId} old_project_id=${oldProjectId} mounted_project_id=${recovered.projectId} reason=${recoveryReason(error)}`);
-          sessionState = recovered;
-          await notify(taskOptions.onProgress, { code: 'generating', stage: '图片生成中', detail: generationDetail }, 'progress_callback');
+          log(`[image-session.poll_retry] task_id=${taskId} resource_id=${resourceId} error=${recoveryReason(error)}`);
+          await timers.sleep(pollIntervalMs);
           continue;
         }
-        const item = listResult.Result?.Items?.find((candidate) => candidate?.ResourceId === resourceId);
         if (!item) {
           await timers.sleep(pollIntervalMs);
           continue;
@@ -513,13 +513,9 @@ export function createImageSession(options = {}) {
         }
         await timers.sleep(pollIntervalMs);
       }
-      return { status: 'failed', resourceId, failedReason: '图片生成超时' };
     } catch (error) {
       if (sessionState && (sessionState.page.isClosed() || !isConnected(sessionState.browser) || isSessionError(error) || isAuthenticationError(error))) {
         invalidate(sessionState.generation);
-      }
-      if (submitted) {
-        return { status: 'failed', resourceId, failedReason: `图片任务已提交，但旧项目 ${sessionState?.projectId || 'unknown'} 的资源 ${resourceId} 轮询上下文失效，未重复提交: ${String(error)}` };
       }
       throw error;
     } finally {
@@ -527,5 +523,5 @@ export function createImageSession(options = {}) {
     }
   }
 
-  return { ensureReady, reopen, runTask };
+  return { ensureReady, reopen, recoverSession, runTask };
 }
