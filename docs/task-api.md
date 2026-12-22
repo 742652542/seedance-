@@ -154,12 +154,15 @@ Content-Type: application/json
 
 | 页面名称 | `VideoMeta.ModelName` 实际值 |
 |---|---|
+| `Seedance-2.6` | `ep-20261221105043-87lkw` |
 | `Seedance-2.5-Flash` | `ep-20261112160431-rl4w7` |
 | `Wan-3.0` | `ali-wan3.0-video` |
 | `Doubao-Seedance-2.5` | `ep-20260729173114-qjxc2` |
 | `Doubao-Seedance-2-0` | `ep-20260322113401-vj4bf` |
 | `Doubao-Seedance-2.0-fast` | `ep-20260320142658-hscwv` |
 | `Doubao-Seedance-2.0-mini` | `doubao-seedance-2-0-mini-260615` |
+
+Canvas 视频（`generate_video`）的 `model` 可传后端名称 `Doubao-Seedance-2.6`、页面名称 `Seedance-2.6`、`doubao-seedance-2.6` 或实际 Code `ep-20261221105043-87lkw`。
 
 这些是当前源码中的 Canvas 模型映射。项目分镜视频只接受 `Doubao-Seedance-2.5`、`Doubao-Seedance-2-0`、`Doubao-Seedance-2.0-fast`、`Doubao-Seedance-2.0-mini` 四个名称。账号实际可用模型和参数以 Dramart 为准。
 

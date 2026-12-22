@@ -137,6 +137,15 @@ test('Wan aliases submit the actual code for reference and head-tail generation'
   }
 });
 
+test('Seedance 2.6 backend and page aliases submit the same Canvas model code', async () => {
+  for (const model of ['Doubao-Seedance-2.6', 'Seedance-2.6', 'doubao-seedance-2.6', 'ep-20261221105043-87lkw']) {
+    const { calls, videoSession } = createHarness();
+    await videoSession.runTask('seedance-26', { model, prompt: 'clouds' });
+    const request = calls.find(call => call.path === '/proxy/api/v1/tasks/video_gen/create');
+    assert.equal(request.body.VideoMeta.ModelName, 'ep-20261221105043-87lkw');
+  }
+});
+
 test('Flash aliases submit the actual model code without changing duration or resolution', async () => {
   const { calls, videoSession } = createHarness();
   for (const model of ['doubao-seedance-2.5-flash', 'Doubao-Seedance-2.5-Flash', 'Seedance-2.5-Flash', 'ep-20261112160431-rl4w7']) {

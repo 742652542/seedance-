@@ -9,6 +9,10 @@ import { needsLogoutCheck } from './dramart-query-error.js';
 const DEFAULT_TEMP_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tmp-canvas-video');
 
 const VIDEO_MODEL_MAP = {
+  'Doubao-Seedance-2.6': 'ep-20261221105043-87lkw',
+  'Seedance-2.6': 'ep-20261221105043-87lkw',
+  'doubao-seedance-2.6': 'ep-20261221105043-87lkw',
+  'ep-20261221105043-87lkw': 'ep-20261221105043-87lkw',
   'Wan-3.0': 'ali-wan3.0-video',
   'wan-3.0': 'ali-wan3.0-video',
   'ali-wan3.0-video': 'ali-wan3.0-video',

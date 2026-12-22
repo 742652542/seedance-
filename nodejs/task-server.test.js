@@ -911,7 +911,7 @@ test('Canvas video API accepts Wan names and code at its supported resolutions',
   });
 });
 
-test('Canvas video API accepts Flash names and code', async () => {
+test('Canvas video API accepts Flash and Seedance 2.6 names and codes', async () => {
   const observed = [];
   await withServer(async (id, requestPath, _body, action, context) => {
     observed.push({ action, request: await readJson(requestPath) });
@@ -919,7 +919,10 @@ test('Canvas video API accepts Flash names and code', async () => {
     await context.writeJson(context.resultPath, context.buildResultData('success', id, item, item, '', '', null, action));
     await fs.rm(context.runningPath, { force: true });
   }, async baseUrl => {
-    for (const model of ['doubao-seedance-2.5-flash', 'Doubao-Seedance-2.5-Flash', 'Seedance-2.5-Flash', 'ep-20261112160431-rl4w7']) {
+    for (const model of [
+      'doubao-seedance-2.5-flash', 'Doubao-Seedance-2.5-Flash', 'Seedance-2.5-Flash', 'ep-20261112160431-rl4w7',
+      'Doubao-Seedance-2.6', 'Seedance-2.6', 'doubao-seedance-2.6', 'ep-20261221105043-87lkw',
+    ]) {
       const response = await postAsk(baseUrl, { model, prompt: 'clouds', duration: 30, resolution: '720p', wait_for_completion: true });
       assert.equal(response.status, 'completed');
       assert.equal(response.result.video_url, 'https://cdn.test/flash.mp4');
