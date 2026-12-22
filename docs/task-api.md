@@ -136,6 +136,7 @@ Content-Type: application/json
 | `resolution` | string | 否 | `720p` | 视频清晰度，支持 `480p`、`720p`、`1080p`、`4k`；大小写输入会规范化为小写 |
 | `ratio` | string | 否 | `16:9` | 视频比例 |
 | `duration` | integer | 否 | `5` | 视频时长，必须是正整数 |
+| `enhance` | boolean | 否 | `false` | 仅 Canvas 视频。设为 `true` 时限单条视频，生成后直接做 1080p、30 FPS 生成式超分，可能额外计费。不能传字符串 |
 | `count` / `n` | number | 否 | `1` | Canvas 视频提交的生成数量，最小为 1 |
 | `output_format` | string | 否 | `mp4` | 输出格式 |
 | `seed` | integer | 否 | `-1` | 会写入任务载荷，当前网页工作流未实际使用 |
@@ -187,6 +188,29 @@ Canvas 视频流程（`action: generate_video`）支持新增的 Flash 模型，
 ```
 
 Flash 映射来自当前已登录 Canvas 页面的实际模型配置。本次未扩展旧项目/分镜流程 `generate_video_project` 的模型列表。
+
+#### 自动超分
+
+```json
+{
+  "action": "generate_video",
+  "model": "Wan-3.0",
+  "prompt": "帆船缓缓驶过湖面",
+  "duration": 5,
+  "resolution": "480p",
+  "enhance": true
+}
+```
+
+`resolution` 仍指定原视频清晰度。省略 `enhance` 或传 `false` 时响应不变。开启后沿用原任务 ID，超分期间仍为 `processing`。原视频生成失败时不提交超分。原视频生成成功后，`result.original_video_url` 保留原链接，`result.video_url` 和文件接口的 `cdn_url` 返回最终交付地址。
+
+| `result.enhance.status` | 最终交付内容 |
+| --- | --- |
+| `success` | 超分视频；`result.enhance.video_url` 为超分链接。 |
+| `skipped` | 原视频已达到 1080p 或更高，直接返回原视频，不单独补帧。 |
+| `failed` | 返回原视频，`result.status` 仍为 `success`，错误见 `result.enhance.error`。需要超分结果的调用方须单独检查该状态。提交超时不能证明上游没有受理。 |
+
+`result.timing` 以秒记录 Canvas 会话内的原视频生成（`generation_seconds`）、衔接（`enhance_prepare_seconds`）、超分提交及查询（`enhance_seconds`）和总耗时（`total_seconds`），不含进入会话前的登录等待。详见 [Canvas 视频](media-generation/canvas-video.md#自动超分)。
 
 ### 3.5 Canvas 视频参考素材与生成模式
 

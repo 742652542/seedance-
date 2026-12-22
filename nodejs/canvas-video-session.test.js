@@ -446,3 +446,51 @@ test('normalization keeps only supported canvas modes and defaults to the live d
   assert.equal(normalized.model, 'ep-20260322113401-vj4bf');
   assert.equal(normalized.genType, 'reference_frame');
 });
+
+test('Canvas enhancement uses the original version once and polls only the new version after a transient failure', async () => {
+  const source = { ResourceId: 'media', Version: '20261221173011590007733', Status: 'done', GeneratedVideos: [{ VideoUrl: 'original' }] };
+  const target = { ...source, Version: '20261221173321805933738', GeneratedVideos: [{ VideoUrl: 'enhanced' }] };
+  let polls = 0;
+  const { calls, videoSession } = createHarness({
+    options: { timers: { sleep: async () => { if (polls > 3) throw new Error('unexpected poll'); } } },
+    post(route, body) {
+      if (route.endsWith('/add')) return { Result: { MediaId: 'media' } };
+      if (body.TaskType === 'gen_video') return { Result: { TaskIds: ['original'] } };
+      if (body.TaskType === 'enhance_video') return { Result: { TaskIds: ['new'], Tasks: [target] } };
+      if (body.Filters.TaskIds[0] === 'original') return { Result: { Videos: [source] } };
+      if (++polls === 1) throw new Error('HTTP 502');
+      return { Result: { Videos: [source, polls === 2 ? { ...target, Status: 'pending' } : target] } };
+    },
+  });
+  const result = await videoSession.runTask('enhance', { prompt: 'lake', enhance: true, resolution: '480p' });
+  assert.equal(result.originalVideoUrl, 'original');
+  assert.equal(result.enhance.status, 'success');
+  assert.equal(result.videos[0].video_url, 'enhanced');
+  assert.equal(calls.length, 7);
+  assert.deepEqual(calls[3].body, {
+    TeamId: 'team', ProjectId: 'project', ScriptId: 'script', ResourceId: 'media', CreatedFrom: 'canvas',
+    TaskType: 'enhance_video', SourceVersion: source.Version, EnhanceVideo: { Resolution: '1080p', Mode: 'generative', FPS: 30 },
+  });
+  for (const call of calls.slice(4)) assert.deepEqual(call.body.Filters, { TaskIds: ['new'], TaskType: ['enhance_video'] });
+});
+
+test('Canvas enhancement skips high resolutions and falls back without retrying ambiguous or rejected submissions', async () => {
+  for (const mode of ['off', '1080p', '400', 'timeout', 'missing', 'failed']) {
+    const source = { ResourceId: 'media', Status: 'done', Version: 'v1', GeneratedVideos: [{ VideoUrl: 'original' }] };
+    const { calls, videoSession } = createHarness({ post(route, body) {
+      if (route.endsWith('/add')) return { Result: { MediaId: 'media' } };
+      if (body.TaskType === 'gen_video') return { Result: { TaskIds: ['original'] } };
+      if (body.Filters?.TaskIds[0] === 'original') return { Result: { Videos: [source] } };
+      if (mode === '400') throw new Error('HTTP 400: {"ResponseMetadata":{"Error":{"MessageZh":"重复超分","Detail":"cannot be applied twice"}}}');
+      if (mode === 'timeout') throw new Error('timeout');
+      if (mode === 'missing') return { Result: {} };
+      const failed = { ...source, Version: 'v2', Status: 'failed', FailedMessage: 'failed' };
+      return { Result: { TaskIds: ['new'], Tasks: [failed], Videos: [failed] } };
+    } });
+    const result = await videoSession.runTask('fallback', { prompt: 'lake', enhance: mode !== 'off', resolution: mode === '1080p' ? mode : '720p' });
+    assert.equal(result.videos[0].video_url, 'original');
+    assert.equal(result.enhance?.status, mode === 'off' ? undefined : mode === '1080p' ? 'skipped' : 'failed');
+    if (mode === '400') assert.match(result.enhance.error, /重复超分.*cannot be applied twice/);
+    assert.equal(calls.filter(c => c.body.TaskType === 'enhance_video').length, ['off', '1080p'].includes(mode) ? 0 : 1);
+  }
+});

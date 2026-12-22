@@ -19,3 +19,11 @@
 - [Canvas 视频会话](../../nodejs/canvas-video-session.js) 复用生图准备好的登录页面和当天项目。普通素材下载或复制到任务临时目录，经上传及资源登记后组成上游引用。远程素材流式写盘，上传也走流。远程和本地文件以及 Data URL 分支默认大小限制为图片 50 MiB、视频 500 MiB。限流覆盖整个共享视频会话，默认同时处理两个素材。
 - 每个任务创建自己的输出 `ResourceId`，提交 `/tasks/video_gen/create` 后使用返回的 `TaskIds` 查询。阶段和结果也显示在 [共享状态面板](image-generation.md#浏览器进度)。页面异常时，会话尝试恢复查询，已提交任务使用原任务 ID。
 - 若一直卡在素材阶段，依次检查输入有效性、下载大小限制、上游素材登记错误和 [传输配置](../operations/runtime-and-data.md#环境变量)。提交响应缺少 `TaskIds` 时会报告错误。收到 `TaskIds` 后，查询超时或 HTTP 502 等错误会记录为 `[canvas-video.poll_retry]`，并继续用原编号查询，直到上游返回终态。项目、集或分镜相关排查见 [项目分镜视频](project-video.md)。
+
+## 自动超分
+
+启用自动超分时，原视频生成成功后直接用原资源的 `ResourceId` 和 `Version`（提交时传 `SourceVersion`）调用 `/proxy/api/v1/tasks/video_gen/create`，指定 `TaskType: enhance_video`。正式执行流程不调用 `get_enhance_quote`，也不依赖报价结果判断能否提交。
+
+在 `generate_video` 请求中传 `enhance: true`，`count` 或 `n` 保持 1。仅对低于 1080p 的原片执行生成式超分（`generative`、1080p、30 FPS），会产生额外用量。省略或传 `false` 时不执行。按 [任务 API](../task-api.md#自动超分) 核对两条链接、超分状态及耗时。
+
+超分沿用同一个本地任务 ID；按新 `TaskIds`、`enhance_video` 查询，同时匹配原 `ResourceId` 和提交返回的新 `Version`。查询遇到 502 或超时只重查，不重新提交。提交失败、返回缺少任务编号或新版本、超分终态失败时交付原视频并记录超分错误。若提示 `video quality enhancement cannot be applied twice`，检查是否误用了已增强的版本。提交超时先核对上游任务，避免重复消费。

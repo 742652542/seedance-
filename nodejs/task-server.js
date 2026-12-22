@@ -810,6 +810,8 @@ function validatePayload(payload, action = 'generate_video') {
     return 'resolution 不支持，可选值为 480p、720p、1080p、4k';
   }
   if (action === 'generate_video') {
+    if (payload.enhance !== undefined && typeof payload.enhance !== 'boolean') return 'enhance 必须为布尔值';
+    if (payload.enhance && Number(payload.count || payload.n || 1) !== 1) return '自动超分仅支持单条视频，count 或 n 请设为 1';
     const genType = payload.gen_type || payload.genType || 'reference_frame';
     if (!['reference_frame', 'head_tail_frame'].includes(genType)) return 'gen_type 不支持，可选值为 reference_frame、head_tail_frame';
     const images = (payload.content || []).filter((item) => item?.type === 'image_url');
@@ -946,6 +948,12 @@ export function createCanvasVideoTaskRunner(options) {
     const ok = generationResult.status === 'succeeded';
     const resultItem = generationResult.response || generationResult;
     const resultData = buildResultData(ok ? 'success' : 'error', id, resultItem, resultItem, ok ? '' : extractError(generationResult, '视频生成失败'), '', taskContext, action);
+    if (generationResult.enhance) {
+      resultData.original_video_url = generationResult.originalVideoUrl;
+      resultData.enhance = generationResult.enhance;
+      resultData.timing = generationResult.timing;
+      if (resultData.enhance.error) resultData.enhance.error = safePanelError(resultData.enhance.error);
+    }
     await options.writeJson(context.resultPath, resultData);
     if (ok) safePanelCall(taskStatusPanel, 'succeed', [id], panelLog);
     else safePanelCall(taskStatusPanel, 'fail', [id, safePanelError(resultData.error)], panelLog);

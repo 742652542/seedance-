@@ -2366,3 +2366,28 @@ test('task app uses the configured default host and accepts an explicit host ove
     await new Promise((resolve) => overridden.close(resolve));
   }
 });
+
+test('Canvas enhance validates opt-in and exposes the final version in result and files', async () => {
+  await withServer(undefined, async baseUrl => {
+    const request = { model: 'Wan-3.0', prompt: 'lake', resolution: '480p', wait_for_completion: true };
+    for (const invalid of [{ enhance: 'false' }, { enhance: true, n: 2 }]) {
+      assert.equal((await postAsk(baseUrl, { ...request, ...invalid })).status, 'error');
+    }
+    const { result } = await postAsk(baseUrl, { ...request, enhance: true });
+    assert.equal(result.video_url, 'https://cdn.test/new.mp4');
+    assert.equal(result.original_video_url, 'https://cdn.test/old.mp4');
+    assert.equal(result.timing.total_seconds, 12);
+    const stored = await getJson(baseUrl, `/api/result/${result.task_id}`);
+    assert.equal(stored.result.enhance.status, 'success');
+    assert.equal(stored.completion_response.Version, 'new');
+    const files = await getJson(baseUrl, `/api/files/${result.task_id}`);
+    assert.equal(files.result.cdn_url, result.video_url);
+  }, {
+    authenticate: async () => {},
+    canvasVideoSession: { async runTask(id, request) {
+      assert.equal(request.enhance, true);
+      return { status: 'succeeded', originalVideoUrl: 'https://cdn.test/old.mp4', enhance: { status: 'success' },
+        timing: { total_seconds: 12 }, response: { Version: 'new', GeneratedVideos: [{ VideoUrl: 'https://cdn.test/new.mp4' }] } };
+    } },
+  });
+});

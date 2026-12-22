@@ -434,7 +434,71 @@ export function createCanvasVideoSession(options = {}) {
     return resourceId;
   }
 
+  const now = timers.now || Date.now;
+
+  function enhanceError(reason) {
+    return [reason.MessageZh || reason.Message || reason.Code, reason.Detail].filter(Boolean).join('：') || '视频超分失败';
+  }
+
+  async function enhanceVideo({ session, target, original, request, taskOptions, poll, started }) {
+    const generated = now();
+    const source = original.response;
+    const resolution = String(source.VideoMeta?.Resolution || request.resolution).toLowerCase();
+    const settings = { Resolution: '1080p', Mode: 'generative', FPS: 30 };
+    const enhance = {
+      enabled: true, source_resolution: resolution, source_version: source.Version,
+      resolution: settings.Resolution, mode: settings.Mode, fps: settings.FPS,
+    };
+    let submitted;
+    function finish(status, result = original, error) {
+      const end = now();
+      const timing = {
+        generation_seconds: (generated - started) / 1000,
+        enhance_prepare_seconds: ((submitted ?? end) - generated) / 1000,
+        enhance_seconds: submitted == null ? 0 : (end - submitted) / 1000,
+        total_seconds: (end - started) / 1000,
+      };
+      enhance.status = status;
+      if (error) enhance.error = error;
+      if (status === 'success') enhance.video_url = result.videos[0].video_url;
+      return { ...result, originalVideoUrl: original.videos[0].video_url, timing, enhance };
+    }
+    if (['1080p', '2k', '4k'].includes(resolution)) return finish('skipped');
+    try {
+      if (typeof source.Version !== 'string' || !source.Version.trim()) throw new Error('原视频缺少有效版本号');
+      if (original.videos.length !== 1 || source.Tasks.length !== 1) throw new Error('自动超分需要唯一的原视频');
+      await notify(taskOptions.onProgress, { code: 'enhance_submitting', stage: '正在提交视频超分', detail: '1080p · 30 FPS' });
+      submitted = now();
+      const created = await post(session, '/proxy/api/v1/tasks/video_gen/create', {
+        TeamId: target.teamId, ProjectId: target.projectId, ScriptId: target.scriptId,
+        ResourceId: target.resourceId, SourceVersion: source.Version, CreatedFrom: 'canvas',
+        TaskType: 'enhance_video', EnhanceVideo: settings,
+      });
+      if (created.ResponseMetadata?.Error) throw new Error(enhanceError(created.ResponseMetadata.Error));
+      const ids = created.Result?.TaskIds?.filter(id => typeof id === 'string' && id.trim());
+      const version = created.Result?.Tasks?.find(item => item.ResourceId === target.resourceId)?.Version;
+      if (!ids?.length || typeof version !== 'string' || !version.trim() || version === source.Version) {
+        throw new Error('超分提交结果缺少有效任务 ID 或新版本号，未重复提交');
+      }
+      enhance.task_ids = ids;
+      enhance.version = version;
+      await notify(taskOptions.onProgress, { code: 'enhancing', stage: '视频超分中', detail: '1080p · 30 FPS' });
+      const result = await poll(ids, 'enhance_video', version);
+      if (result.status !== 'succeeded' || !result.videos[0]?.video_url) throw new Error(result.failedReason || '超分结果缺少视频地址');
+      return finish('success', result);
+    } catch (error) {
+      const message = String(error.message || error);
+      const json = message.match(/HTTP \d+: (\{.*\})$/s);
+      let reason;
+      if (json) {
+        try { reason = JSON.parse(json[1]).ResponseMetadata?.Error; } catch { /* 非 JSON 错误保留原消息 */ }
+      }
+      return finish('failed', original, reason ? enhanceError(reason) : message);
+    }
+  }
+
   async function runTask(taskId, rawRequest, taskOptions = {}) {
+    const started = rawRequest.enhance === true ? now() : undefined;
     const taskDir = path.join(tempRoot, String(taskId).replace(/[^a-zA-Z0-9._-]/g, '_'));
     await fs.mkdir(taskDir, { recursive: true });
     try {
@@ -506,42 +570,53 @@ export function createCanvasVideoSession(options = {}) {
         scriptId: session.scriptId,
         resourceId,
       };
-      let needsSessionRecovery = false;
-      while (true) {
-        let items;
-        try {
-          if (needsSessionRecovery) {
-            session = await recoverSession(session);
-            needsSessionRecovery = false;
+      async function poll(taskIds, taskType, version) {
+        let needsSessionRecovery = false;
+        while (true) {
+          let items;
+          try {
+            if (needsSessionRecovery) {
+              session = await recoverSession(session);
+              needsSessionRecovery = false;
+            }
+            const response = await post(session, '/proxy/api/v1/tasks/video_gen/list', {
+              TeamId: pollingTarget.teamId,
+              ProjectId: pollingTarget.projectId,
+              ScriptId: pollingTarget.scriptId,
+              Filters: { TaskIds: taskIds, TaskType: [taskType] },
+            });
+            if (version && response.ResponseMetadata?.Error) return { status: 'failed', failedReason: enhanceError(response.ResponseMetadata.Error) };
+            items = (response.Result?.Videos || []).filter((entry) => entry?.ResourceId === pollingTarget.resourceId && (!version || entry.Version === version));
+          } catch (error) {
+            if (version && /HTTP 400:/.test(error.message)) throw error;
+            if (needsLogoutCheck(error)) void notify(options.onLogoutCheck, error);
+            needsSessionRecovery ||= isSessionError(error) || session.page?.isClosed?.() || !isConnected(session.browser);
+            log(`[canvas-video.poll_retry] task_id=${taskId} resource_id=${resourceId} error=${String(error)}`);
+            await timers.sleep(pollIntervalMs);
+            continue;
           }
-          const response = await post(session, '/proxy/api/v1/tasks/video_gen/list', {
-            TeamId: pollingTarget.teamId,
-            ProjectId: pollingTarget.projectId,
-            ScriptId: pollingTarget.scriptId,
-            Filters: { TaskIds: taskIds, TaskType: ['gen_video'] },
-          });
-          items = (response.Result?.Videos || []).filter((entry) => entry?.ResourceId === pollingTarget.resourceId);
-        } catch (error) {
-          if (needsLogoutCheck(error)) void notify(options.onLogoutCheck, error);
-          needsSessionRecovery ||= isSessionError(error) || session.page?.isClosed?.() || !isConnected(session.browser);
-          log(`[canvas-video.poll_retry] task_id=${taskId} resource_id=${resourceId} error=${String(error)}`);
+          if (!items.length) {
+            await timers.sleep(pollIntervalMs);
+            continue;
+          }
+          const terminal = (item) => ['done', 'failed', 'cancelled', 'canceled', 'expired'].includes(String(item.Status || '').toLowerCase()) || item.FailedReason;
+          if (items.every(terminal)) {
+            const generated = items.flatMap(outputVideos);
+            const responseItem = { ...items[0], GeneratedVideos: items.flatMap((item) => item.GeneratedVideos || []), Tasks: items };
+            const completed = !version || items.every(item => !item.FailedReason && item.Status?.toLowerCase() === 'done');
+            if (generated.length && completed) {
+              return { status: 'succeeded', resourceId, response: responseItem, videos: generated };
+            }
+            const failed = items.find((item) => item.FailedMessage || item.FailedReason) || items[0];
+            return { status: 'failed', resourceId, response: responseItem, failedReason: failed.FailedMessage || failed.FailedReason || failed.Status || '视频生成失败' };
+          }
           await timers.sleep(pollIntervalMs);
-          continue;
         }
-        if (!items.length) {
-          await timers.sleep(pollIntervalMs);
-          continue;
-        }
-        const terminal = (item) => ['done', 'failed', 'cancelled', 'canceled', 'expired'].includes(String(item.Status || '').toLowerCase()) || item.FailedReason;
-        if (items.every(terminal)) {
-          const generated = items.flatMap(outputVideos);
-          const responseItem = { ...items[0], GeneratedVideos: items.flatMap((item) => item.GeneratedVideos || []), Tasks: items };
-          if (generated.length) return { status: 'succeeded', resourceId, response: responseItem, videos: generated };
-          const failed = items.find((item) => item.FailedMessage || item.FailedReason) || items[0];
-          return { status: 'failed', resourceId, response: responseItem, failedReason: failed.FailedMessage || failed.FailedReason || failed.Status || '视频生成失败' };
-        }
-        await timers.sleep(pollIntervalMs);
       }
+
+      const original = await poll(taskIds, 'gen_video');
+      if (request.enhance !== true || original.status !== 'succeeded') return original;
+      return await enhanceVideo({ session, target: pollingTarget, original, request, taskOptions, poll, started });
     } finally {
       await fs.rm(taskDir, { recursive: true, force: true }).catch((error) => log(`[canvas-video.cleanup_error] task_id=${taskId} error=${String(error)}`));
     }
